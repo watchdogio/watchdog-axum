@@ -1,0 +1,26 @@
+# Keep local configuration, secrets and analytics out of Git.
+.env*
+*.pem
+*.key
+*.p12
+*.log
+*.parquet
+*.json.gz
+.DS_Store
+.local/
+build/
+dist/
+target/
+node_modules/
+__pycache__/
+.venv/
+.gradle/
+.build/
+.swiftpm/
+.dart_tool/
+bin/
+obj/
+.npmrc
+.cargo/credentials*
+*.tgz
+*.crate
