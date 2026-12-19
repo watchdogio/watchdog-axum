@@ -65,7 +65,7 @@ impl Insights {
         get(script).post(move |headers: HeaderMap, body: Body| async move {
             match self.forward(&headers, body).await {
                 Ok(response) => response,
-                Err(status) => receipt(status, false),
+                Err(status) => receipt(status),
             }
         })
     }
@@ -205,13 +205,10 @@ impl Insights {
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         manifest::observe(upstream.headers());
-        let check = upstream
-            .headers()
-            .get("watchdog-recording")
-            .is_some_and(|v| v == "check");
-        Ok(receipt(
+        Ok(event_receipt(
             upstream.status(),
-            !disabled && check && release.recording(),
+            upstream.headers(),
+            !disabled && release.recording(),
         ))
     }
     async fn replay(
@@ -304,7 +301,7 @@ impl Insights {
             )
                 .into_response());
         }
-        let mut result = receipt(r.status(), false);
+        let mut result = receipt(r.status());
         if proof.is_some()
             && r.status() == StatusCode::ACCEPTED
             && r.headers()
@@ -340,15 +337,15 @@ async fn script(uri: axum::http::Uri) -> Response {
         None | Some("") => "tracker.js",
         Some(q) => match q.strip_prefix("wd=") {
             Some(n) if manifest::valid_name(n) => n,
-            _ => return receipt(StatusCode::NOT_FOUND, false),
+            _ => return receipt(StatusCode::NOT_FOUND),
         },
     };
     let release = match manifest::current().await {
         Ok(r) => r,
-        Err(status) => return receipt(status, false),
+        Err(status) => return receipt(status),
     };
     let Some(bytes) = release.asset(name) else {
-        return receipt(StatusCode::NOT_FOUND, false);
+        return receipt(StatusCode::NOT_FOUND);
     };
     (
         [
@@ -379,9 +376,27 @@ fn authorize(out: &mut HeaderMap) -> Result<(), StatusCode> {
     Ok(())
 }
 
-fn receipt(status: StatusCode, check: bool) -> Response {
-    let mut response = (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
-    if status == StatusCode::ACCEPTED && check {
+fn receipt(status: StatusCode) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
+fn event_receipt(status: StatusCode, upstream: &HeaderMap, recording: bool) -> Response {
+    let mut response = receipt(status);
+    if status != StatusCode::ACCEPTED {
+        return response;
+    }
+    // Match a single explicit opt-in, including when recording is disabled.
+    let mut errors = upstream.get_all("watchdog-errors").iter();
+    if errors.next().is_some_and(|v| v == "on") && errors.next().is_none() {
+        response
+            .headers_mut()
+            .insert("watchdog-errors", HeaderValue::from_static("on"));
+    }
+    if recording
+        && upstream
+            .get("watchdog-recording")
+            .is_some_and(|v| v == "check")
+    {
         response
             .headers_mut()
             .insert("watchdog-recording", HeaderValue::from_static("check"));
@@ -452,15 +467,44 @@ mod tests {
                 Err(StatusCode::BAD_REQUEST)
             );
         }
-        assert_eq!(
-            receipt(StatusCode::ACCEPTED, true).headers()["watchdog-recording"],
-            "check"
-        );
-        assert!(
-            !receipt(StatusCode::BAD_REQUEST, true)
-                .headers()
-                .contains_key("watchdog-recording")
-        );
+    }
+
+    #[test]
+    fn event_headers_require_an_accepted_response_and_exact_signals() {
+        let mut upstream = HeaderMap::new();
+        upstream.insert("watchdog-recording", HeaderValue::from_static("check"));
+        upstream.insert(header::SET_COOKIE, HeaderValue::from_static("private"));
+        for signal in [None, Some("off"), Some("ON"), Some("on, off")] {
+            if let Some(value) = signal {
+                upstream.insert("watchdog-errors", HeaderValue::from_static(value));
+            }
+            let result = event_receipt(StatusCode::ACCEPTED, &upstream, true);
+            assert!(!result.headers().contains_key("watchdog-errors"));
+            assert_eq!(result.headers()["watchdog-recording"], "check");
+        }
+        upstream.insert("watchdog-errors", HeaderValue::from_static("on"));
+        for recording in [true, false] {
+            let result = event_receipt(StatusCode::ACCEPTED, &upstream, recording);
+            assert_eq!(result.headers()["watchdog-errors"], "on");
+            assert_eq!(
+                result.headers().contains_key("watchdog-recording"),
+                recording
+            );
+            assert!(!result.headers().contains_key(header::SET_COOKIE));
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::NO_CONTENT,
+            StatusCode::BAD_REQUEST,
+        ] {
+            let result = event_receipt(status, &upstream, true);
+            assert_eq!(result.status(), status);
+            assert!(!result.headers().contains_key("watchdog-errors"));
+            assert!(!result.headers().contains_key("watchdog-recording"));
+        }
+        upstream.append("watchdog-errors", HeaderValue::from_static("off"));
+        let result = event_receipt(StatusCode::ACCEPTED, &upstream, true);
+        assert!(!result.headers().contains_key("watchdog-errors"));
     }
 
     #[tokio::test]

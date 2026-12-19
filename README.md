@@ -30,6 +30,10 @@ The default visitor IP header is `CF-Connecting-IP`. Restrict access to the trus
 
 GET serves the cached tracker. POST accepts batches of up to ten events and 32 KiB. Starting with 0.2, the tracker automatically checks the dashboard setting on eligible pageviews. Leave the attribute unset for this default. Set `data-recording="off"` to disable detection for a document. The proxy reports that override with `Watchdog-Recording-Detection: off` and suppresses the recording check. Keep the script off private pages.
 
+## JavaScript error tracking
+
+Starting with 0.3.1, the route forwards `Watchdog-Errors: on` when the collector returns it with HTTP 202 for an analytics POST. Error tracking follows the website setting independently of session recording. If you use 0.3.0, upgrade the dependency and redeploy your server. Manifest refreshes leave the server’s header rules unchanged. The standard route needs no configuration changes. If you wrap the route, preserve this response header.
+
 ## Same-origin delivery
 
 The browser uses only the configured route. A GET with no query serves the tracker. After an eligible pageview, the browser requests `?wd=replay.js` and `?wd=worker.js` from that same route. Allow `'self'` for `script-src`, `worker-src` and `connect-src`. Preserve the query string in your CDN cache key. Never cache POST responses.
