@@ -4,8 +4,9 @@ version = "0.2.0"
 edition = "2024"
 description = "First-party Watchdog analytics for Axum"
 license = "MIT"
+repository = "https://github.com/watchdogio/watchdog-axum"
 homepage = "https://watchdog.io"
-include = ["Cargo.toml", "src/lib.rs", "tracker.js", "README.md"]
+include = ["Cargo.toml", "src/lib.rs", "tracker.js", "README.md", "LICENSE"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
