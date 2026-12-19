@@ -1,5 +1,7 @@
 # Watchdog for Axum
 
+[![crates.io version](https://img.shields.io/crates/v/watchdogio-axum)](https://crates.io/crates/watchdogio-axum)
+
 [crates.io](https://crates.io/crates/watchdogio-axum) · [API reference](https://docs.rs/watchdogio-axum) · [Watchdog documentation](https://watchdog.io/docs)
 
 ```sh
@@ -26,8 +28,16 @@ Add the tracker once to the public layout after any required consent.
 
 The default visitor IP header is `CF-Connecting-IP`. Restrict access to the trusted proxy and ensure it overwrites this header. To select a different trusted header use `.trusted_ip_headers("x-real-ip", None)`. Configure a fallback only when both headers are controlled by the ingress. Use `.aliases(&["alias.example.com"])` for a verified alternate hostname of this same property. The proxy normalizes a matching alias origin and internal referrals to the registered HTTPS hostname.
 
-GET serves the embedded tracker. POST accepts batches of up to ten events and 32 KiB. Starting with 0.2, the tracker automatically checks the dashboard setting on eligible pageviews. Leave the attribute unset for this default. Set `data-recording="off"` to disable detection for a document. The proxy reports that override with `Watchdog-Recording-Detection: off` and suppresses the recording check. Replay uses the Watchdog collector directly. Keep the script off private pages.
+GET serves the cached tracker. POST accepts batches of up to ten events and 32 KiB. Starting with 0.2, the tracker automatically checks the dashboard setting on eligible pageviews. Leave the attribute unset for this default. Set `data-recording="off"` to disable detection for a document. The proxy reports that override with `Watchdog-Recording-Detection: off` and suppresses the recording check. Keep the script off private pages.
+
+## Same-origin delivery
+
+The browser uses only the configured route. A GET with no query serves the tracker. After an eligible pageview, the browser requests `?wd=replay.js` and `?wd=worker.js` from that same route. Allow `'self'` for `script-src`, `worker-src` and `connect-src`. Preserve the query string in your CDN cache key. Never cache POST responses.
+
+The server fetches a small manifest from `https://t.watchdog.io/v1/sdk/manifest.json`. It caches the tracker, recorder and worker in memory after verifying their SHA-256 hashes. A cold process loads a complete release. Warm requests use the cached release immediately. After ten minutes, or on a newer service revision, one background refresh downloads changed scripts and swaps them in together. A failed refresh keeps the verified release for up to one hour from its last successful validation. With no usable release the route returns 503. This integration trusts Watchdog to supply executable JavaScript.
+
+If your route wraps the handlers, pass the original GET request and forward POSTs with `Watchdog-Replay-Site` before parsing analytics JSON. The SDK validates the permission or upload request separately. Replay uploads carry a short-lived `Watchdog-Replay` permission and at most 1 MiB of compressed data plus 1 KiB of metadata. Configure your ingress accordingly. Only the server contacts Watchdog. It pins the origin and rejects redirects.
 
 ## Development
 
-Run `cargo test --locked` with a Rust 2024 toolchain. Tests use synthetic requests. The browser tracker is embedded from `tracker.js` when the crate compiles.
+Run `cargo test --locked` with a Rust 2024 toolchain. Tests use synthetic requests. The server fetches the browser scripts at runtime.

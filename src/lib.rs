@@ -12,8 +12,7 @@ use reqwest::Client;
 
 const LIMIT: usize = 32_768;
 const DETECTION: &str = "watchdog-recording-detection";
-const TRACKER: &str = include_str!("../tracker.js");
-const COLLECTOR: &str = "https://t.watchdog.io/v1/events";
+mod manifest;
 static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -61,7 +60,7 @@ impl Insights {
         self
     }
 
-    /// Mount the bundled tracker and event collector on one first-party path.
+    /// Mount the cached tracker, replay assets, and event collector on one first-party path.
     pub fn routes<S: Clone + Send + Sync + 'static>(self) -> MethodRouter<S> {
         get(script).post(move |headers: HeaderMap, body: Body| async move {
             match self.forward(&headers, body).await {
@@ -172,6 +171,12 @@ impl Insights {
 
     async fn forward(&self, headers: &HeaderMap, body: Body) -> Result<Response, StatusCode> {
         let mut out = self.forwarding(headers)?;
+        if headers.contains_key("watchdog-replay-site") {
+            return self.replay(headers, out, body).await;
+        }
+        if headers.contains_key("watchdog-replay") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let bytes = to_bytes(body, LIMIT)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
@@ -180,40 +185,198 @@ impl Insights {
         if disabled {
             out.insert(DETECTION, HeaderValue::from_static("off"));
         }
-        let mut key = std::env::var("WATCHDOG_PROXY_KEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .and_then(|key| HeaderValue::from_str(key.trim()).ok())
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        key.set_sensitive(true);
-        out.insert("watchdog-proxy-key", key);
+        authorize(&mut out)?;
+        let release = manifest::current().await?;
+        if release.routes.events == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let client = CLIENT
             .as_ref()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let upstream = client
-            .post(COLLECTOR)
+            .post(format!(
+                "{}/v{}/events",
+                manifest::ORIGIN,
+                release.routes.events
+            ))
             .headers(out)
             .body(bytes)
             .send()
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        manifest::observe(upstream.headers());
         let check = upstream
             .headers()
             .get("watchdog-recording")
             .is_some_and(|v| v == "check");
-        Ok(receipt(upstream.status(), !disabled && check))
+        Ok(receipt(
+            upstream.status(),
+            !disabled && check && release.recording(),
+        ))
+    }
+    async fn replay(
+        &self,
+        h: &HeaderMap,
+        mut out: HeaderMap,
+        body: Body,
+    ) -> Result<Response, StatusCode> {
+        if h.get("watchdog-replay-site").and_then(|v| v.to_str().ok()) != Some(self.site)
+            || !self.site.starts_with("wd_")
+            || self.site.len() > 67
+            || self.site.len() < 4
+            || !self.site[3..]
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || h.get(DETECTION).is_some_and(|v| v == "off")
+            || h.get("sec-fetch-site").is_some_and(|v| v != "same-origin")
+            || !out.contains_key(header::ORIGIN)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let proof = h.get("watchdog-replay");
+        if let Some(p) = proof {
+            if !p.to_str().is_ok_and(valid_proof) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if h.get(header::CONTENT_TYPE)
+                .is_none_or(|v| v != "application/octet-stream")
+                || h.contains_key(header::CONTENT_ENCODING)
+            {
+                return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            }
+            out.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            out.insert("watchdog-replay", p.clone());
+        } else {
+            out.remove(header::CONTENT_TYPE);
+        }
+        let bytes = to_bytes(body, if proof.is_some() { 1048576 + 1024 } else { 0 })
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if proof.is_some() == bytes.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        authorize(&mut out)?;
+        let release = manifest::current().await?;
+        let version = if proof.is_some() {
+            release.routes.upload
+        } else {
+            release.routes.permission
+        };
+        if version == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let url = format!("{}/v{version}/replay/{}", manifest::ORIGIN, self.site);
+        let client = CLIENT
+            .as_ref()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let request = if proof.is_some() {
+            client
+                .post(url)
+                .timeout(Duration::from_secs(15))
+                .body(bytes)
+        } else {
+            client.get(url)
+        };
+        let r = request
+            .headers(out)
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        manifest::observe(r.headers());
+        if proof.is_none() && r.status() == StatusCode::OK {
+            let bytes = manifest::bounded(r, 4096)
+                .await
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            let permission: Option<String> =
+                serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if permission.as_deref().is_some_and(|s| !valid_proof(s)) {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CONTENT_TYPE, "application/json"),
+                ],
+                bytes,
+            )
+                .into_response());
+        }
+        let mut result = receipt(r.status(), false);
+        if proof.is_some()
+            && r.status() == StatusCode::ACCEPTED
+            && r.headers()
+                .get("watchdog-replay-interval")
+                .is_some_and(|v| v == "3000")
+        {
+            result
+                .headers_mut()
+                .insert("watchdog-replay-interval", HeaderValue::from_static("3000"));
+        }
+        Ok(result)
     }
 }
 
-async fn script() -> impl IntoResponse {
+fn valid_proof(s: &str) -> bool {
+    let mut parts = s.split('.');
+    parts
+        .next()
+        .is_some_and(|v| v.len() == 10 && v.bytes().all(|c| c.is_ascii_digit()))
+        && parts
+            .next()
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+        && parts.next().is_none_or(|v| {
+            (1..=2300).contains(&v.len())
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        })
+        && parts.next().is_none()
+}
+
+async fn script(uri: axum::http::Uri) -> Response {
+    let name = match uri.query() {
+        None | Some("") => "tracker.js",
+        Some(q) => match q.strip_prefix("wd=") {
+            Some(n) if manifest::valid_name(n) => n,
+            _ => return receipt(StatusCode::NOT_FOUND, false),
+        },
+    };
+    let release = match manifest::current().await {
+        Ok(r) => r,
+        Err(status) => return receipt(status, false),
+    };
+    let Some(bytes) = release.asset(name) else {
+        return receipt(StatusCode::NOT_FOUND, false);
+    };
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=300"),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=300, stale-while-revalidate=60",
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
         ],
-        TRACKER,
+        bytes,
     )
+        .into_response()
+}
+
+fn authorize(out: &mut HeaderMap) -> Result<(), StatusCode> {
+    let mut key = std::env::var("WATCHDOG_PROXY_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .and_then(|key| HeaderValue::from_str(key.trim()).ok())
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    key.set_sensitive(true);
+    out.insert("watchdog-proxy-key", key);
+    Ok(())
 }
 
 fn receipt(status: StatusCode, check: bool) -> Response {
@@ -301,16 +464,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_route_serves_script_and_rejects_oversize_posts() {
+    async fn reject_unknown_scripts_wrong_replay_site_and_oversize_posts() {
         let app = Router::new().route("/insights", site().routes());
-        let get = Request::get("/insights").body(Body::empty()).unwrap();
-        let response = app.clone().oneshot(get).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["cache-control"], "public, max-age=300");
+        let get = Request::get("/insights?wd=../evil.js")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(
-            to_bytes(response.into_body(), LIMIT).await.unwrap(),
-            TRACKER
+            app.clone().oneshot(get).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
+        let post = Request::post("/insights")
+            .header("host", "example.com")
+            .header("cf-connecting-ip", "192.0.2.1")
+            .header("origin", "https://example.com")
+            .header("watchdog-replay-site", "wd_wrong")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(post).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(valid_proof(&format!("1800000000.{}.YWJj", "a".repeat(64))));
+        assert!(!valid_proof("x.y"));
         let post = Request::post("/insights")
             .header("host", "example.com")
             .header("cf-connecting-ip", "192.0.2.1")
