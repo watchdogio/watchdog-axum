@@ -13,6 +13,8 @@ use reqwest::Client;
 const LIMIT: usize = 32_768;
 const DETECTION: &str = "watchdog-recording-detection";
 mod manifest;
+mod errors;
+pub use errors::{ServerErrors, Report};
 static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())

@@ -45,3 +45,24 @@ If your route wraps the handlers, pass the original GET request and forward POST
 ## Development
 
 Run `cargo test --locked` with a Rust 2024 toolchain. Tests use synthetic requests. The server fetches the browser scripts at runtime.
+
+## Optional server errors
+
+With `watchdogio-axum` 0.4.0 or later, add the layer to your application routes. Set `WATCHDOG_PROXY_KEY`, and optionally `WATCHDOG_ENVIRONMENT` and `WATCHDOG_RELEASE`.
+
+```rust
+use axum::{Router, routing::get};
+use watchdogio_axum::Insights;
+
+let insights = Insights::new("wd_yourid", "example.com");
+let app: Router = Router::new()
+    .route("/items/{id}", get(|| async { "item" }))
+    .layer(insights.server_errors())
+    .route("/insights", insights.routes());
+```
+
+The layer observes unwinding request panics and resumes the original panic. Install any existing panic-to-response layer outside this one. Abort-mode panics and detached tasks cannot be observed by request middleware. Rust does not generally supply the original backtrace after unwinding.
+
+For a handled Rust error call `insights.capture_error(&error).await`. Use `insights.server_errors().capture(Report { ... }).await` to supply a route template, original stack or explicit replay context. Configure `.before_send(|report| ...)` on the reporter to edit or discard a scrubbed report.
+
+Only install the error hook on your backend. Review redaction, opt-in notifications and [explicit replay links](https://watchdog.io/docs/server-errors) before enabling reports. Server collection can be disabled independently under **Settings → Errors**.
